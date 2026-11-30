@@ -48,7 +48,7 @@ const int PINO_BTN_CONFIRMAR = 10;  // Botão para confirmar a alteração (OK)
 // ============================================================================
 const int TEMP_MINIMA  = 0;     // Limite mínimo de ajuste (°C)
 const int TEMP_MAXIMA  = 100;   // Limite máximo de ajuste para água na chaleira (°C)
-const int TEMP_INICIAL = 85;    // Temperatura alvo padrão ao ligar (°C)
+const int TEMP_INICIAL = 20;    // Temperatura alvo padrão ao ligar (°C)
 const int HISTERESE    = 1;     // Histerese (°C) para evitar que o relé oscile rapidamente
 
 // ============================================================================
