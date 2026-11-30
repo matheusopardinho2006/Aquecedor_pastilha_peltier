@@ -6,39 +6,36 @@
 #include <math.h>
 
 // ============================================================================
-// MAPEAMENTO DE PINOS DO CIRCUITO (CHALEIRA COM SENSOR DS18B20 + LCD I2C)
+// MAPEAMENTO DE PINOS DO CIRCUITO (AQUECEDOR PASTILHA PELTIER + DS18B20 + I2C)
 // ============================================================================
 
 // 1. Sensor de Temperatura Digital DS18B20 (3 fios):
 //   - Fio Vermelho -> 5V
 //   - Fio Preto    -> GND
-//   - Fio Amarelo/Branco (Dados) -> Porta Digital 7
-//   (Nota: O DS18B20 utiliza um resistor de pull-up de 4.7k ohms entre o fio de
-//    Dados [Amarelo] e o 5V [Vermelho], caso não seja um módulo com resistor integrado)
+//   - Fio Amarelo/Branco (Dados) -> Porta Digital 7 (com resistor 4.7k/10k para o 5V)
 const int PINO_SENSOR = 7;
 
-// 2. Módulo Relé (Aquecedor da Chaleira):
+// 2. Módulo Relé (Aquecedor / Pastilha Peltier):
 // Conectado na porta digital 2 do Arduino.
 const int PINO_RELE = 2;
 
-// Define o nível lógico que aciona o seu relé:
-// - Use HIGH se o relé for acionado por transistor NPN (BC548) ou módulo ativo em HIGH.
-// - Altere para LOW caso utilize um módulo relé comercial optoacoplado ativo em nível baixo.
-const int RELE_LIGADO    = HIGH;
-const int RELE_DESLIGADO = LOW;
+// ATENÇÃO AO NÍVEL LÓGICO DO SEU MÓDULO RELÉ:
+// - Se quando o display mostra "LIG" o seu relé apaga (funciona invertido),
+//   basta trocar RELE_ATIVADO_EM_LOW para true abaixo!
+// - false: Relé liga com HIGH (5V) e desliga com LOW (0V) [Transistor BC548 / Relé ativo em HIGH]
+// - true : Relé liga com LOW (0V) e desliga com HIGH (5V) [Módulo Relé Arduino ativo em LOW]
+const bool RELE_ATIVADO_EM_LOW = false;
+
+const int RELE_LIGADO    = RELE_ATIVADO_EM_LOW ? LOW  : HIGH;
+const int RELE_DESLIGADO = RELE_ATIVADO_EM_LOW ? HIGH : LOW;
 
 // 3. Display LCD 16x2 com Módulo Adaptador I2C (PCF8574):
-//   - GND -> GND
-//   - VCC -> 5V
-//   - SDA -> Porta Analógica A4 (ou pino SDA dedicado)
-//   - SCL -> Porta Analógica A5 (ou pino SCL dedicado)
+//   - GND -> GND | VCC -> 5V | SDA -> A4 | SCL -> A5
 const uint8_t ENDERECO_LCD_I2C = 0x27;
 const uint8_t COLUNAS_LCD      = 16;
 const uint8_t LINHAS_LCD       = 2;
 
-// 4. Botões de Controle (Substituindo o Potenciômetro RV1 do esquema original):
-// Utilizam INPUT_PULLUP interno: conecte um terminal de cada botão no pino (8, 9 ou 10)
-// e o outro terminal diretamente no GND.
+// 4. Botões de Controle (Pino digital -> Botão -> GND):
 const int PINO_BTN_DIMINUIR  = 8;   // Botão para diminuir a temperatura (-)
 const int PINO_BTN_AUMENTAR  = 9;   // Botão para aumentar a temperatura (+)
 const int PINO_BTN_CONFIRMAR = 10;  // Botão para confirmar a alteração (OK)
@@ -46,10 +43,14 @@ const int PINO_BTN_CONFIRMAR = 10;  // Botão para confirmar a alteração (OK)
 // ============================================================================
 // PARÂMETROS DE CONTROLE DE TEMPERATURA
 // ============================================================================
-const int TEMP_MINIMA  = 0;     // Limite mínimo de ajuste (°C)
-const int TEMP_MAXIMA  = 100;   // Limite máximo de ajuste para água na chaleira (°C)
-const int TEMP_INICIAL = 20;    // Temperatura alvo padrão ao ligar (°C)
-const int HISTERESE    = 1;     // Histerese (°C) para evitar que o relé oscile rapidamente
+const int   TEMP_MINIMA  = 0;     // Limite mínimo de ajuste (°C)
+const int   TEMP_MAXIMA  = 100;   // Limite máximo de ajuste (°C)
+const int   TEMP_INICIAL = 20;    // Temperatura alvo padrão ao ligar (°C)
+const float HISTERESE_C  = 0.5f;  // Histerese em °C (liga quando cai 0.5°C abaixo do alvo)
+
+// Número máximo de leituras inválidas seguidas antes de declarar erro no sensor
+// (Evita que um ruído elétrico pontual ao ligar a Peltier desligue o aquecedor)
+const int MAX_FALHAS_CONSECUTIVAS = 5;
 
 // ============================================================================
 // TEMPORIZAÇÃO NÃO-BLOQUEANTE (millis)
@@ -65,13 +66,17 @@ OneWire oneWire(PINO_SENSOR);
 DallasTemperature sensorDS18B20(&oneWire);
 LiquidCrystal_I2C lcd(ENDERECO_LCD_I2C, COLUNAS_LCD, LINHAS_LCD);
 
-int temperaturaAtual       = 0;
-int temperaturaConfirmada  = TEMP_INICIAL;  // Setpoint ativo usado pelo controle do relé
-int temperaturaEmAjuste    = TEMP_INICIAL;  // Valor temporário alterado pelos botões +/-
-bool sensorConectado       = true;          // Indica se o DS18B20 respondeu corretamente
-bool ajustePendente        = false;         // Indica se há alteração aguardando confirmação
-bool aquecedorLigado       = false;         // Estado atual do relé do aquecedor
-bool exibindoConfirmacao   = false;         // Flag para feedback visual no LCD após confirmar
+float temperaturaRealC      = 20.0f;        // Temperatura exata em float para controle preciso
+int   temperaturaAtual      = 20;           // Temperatura arredondada para exibição no LCD
+int   temperaturaConfirmada = TEMP_INICIAL; // Setpoint ativo usado pelo controle do relé
+int   temperaturaEmAjuste   = TEMP_INICIAL; // Valor temporário alterado pelos botões +/-
+
+bool  sensorConectado       = true;         // Indica se o DS18B20 está respondendo
+int   falhasConsecutivas    = 0;            // Contador para filtrar ruídos pontuais do DS18B20
+bool  primeiraLeituraFeita  = false;        // Controla inicialização do filtro do sensor
+bool  ajustePendente        = false;        // Indica se há alteração aguardando confirmação
+bool  aquecedorLigado       = false;        // Estado atual do relé do aquecedor
+bool  exibindoConfirmacao   = false;        // Flag para feedback visual no LCD após confirmar
 
 unsigned long ultimaAtualizacaoSensor = 0;
 unsigned long instanteConfirmacao     = 0;
@@ -94,7 +99,7 @@ Botao btnConfirmar = {PINO_BTN_CONFIRMAR, HIGH, HIGH, 0};
 bool botaoFoiPressionado(Botao &botao);
 void processarBotoes();
 void lerSensorDS18B20();
-void atualizarControleRele();
+void atualizarControleRele(bool acabouDeConfirmar = false);
 void atualizarDisplayLCD();
 void imprimirStatusSerial();
 
@@ -116,7 +121,7 @@ void setup() {
   // Ativa pull-up interno auxiliar no pino do sensor e inicializa o DS18B20
   pinMode(PINO_SENSOR, INPUT_PULLUP);
   sensorDS18B20.begin();
-  sensorDS18B20.setResolution(10); // Resolução de 10 bits (conversão rápida < 190ms)
+  sensorDS18B20.setResolution(10); // Resolução de 10 bits (0.25°C, conversão em ~187ms)
 
   // Inicializa o Display LCD 16x2 via I2C e acende a luz de fundo (backlight)
   lcd.init();
@@ -131,7 +136,7 @@ void setup() {
   Serial.println(" Sistema de Controle - Chaleira (DS18B20 + I2C) ");
   Serial.println("================================================");
 
-  // Faz a primeira conversão completa durante a tela de abertura
+  // Faz a primeira conversão completa de forma síncrona durante a abertura
   sensorDS18B20.setWaitForConversion(true);
   sensorDS18B20.requestTemperatures();
 
@@ -143,7 +148,7 @@ void setup() {
 
   // Lê o resultado da primeira conversão e atualiza relé e LCD
   lerSensorDS18B20();
-  atualizarControleRele();
+  atualizarControleRele(true);
   atualizarDisplayLCD();
   ultimaAtualizacaoSensor = millis();
 }
@@ -165,7 +170,7 @@ void loop() {
   if (millis() - ultimaAtualizacaoSensor >= INTERVALO_LEITURA_MS) {
     ultimaAtualizacaoSensor = millis();
     lerSensorDS18B20();
-    atualizarControleRele();
+    atualizarControleRele(false);
     atualizarDisplayLCD();
     imprimirStatusSerial();
   }
@@ -238,42 +243,77 @@ void processarBotoes() {
     Serial.print(temperaturaConfirmada);
     Serial.println(" *C");
 
-    // Reavalia imediatamente o estado do relé com a nova temperatura confirmada
-    atualizarControleRele();
+    // Reavalia imediatamente o estado do relé forçando acionamento se Atual < Alvo
+    atualizarControleRele(true);
     atualizarDisplayLCD();
   }
 }
 
+/**
+ * Lê o DS18B20 com filtro contra ruídos elétricos de chaveamento da Peltier:
+ * - Ignora leituras únicas corrompidas (-127°C) a menos que ocorram 5 vezes seguidas.
+ * - Ignora o valor espúrio de reset de energia do DS18B20 (+85.0°C) caso a temperatura
+ *   anterior estivesse longe de 85°C, evitando que o aquecedor desligue antes da hora!
+ */
 void lerSensorDS18B20() {
   float leituraC = sensorDS18B20.getTempCByIndex(0);
 
   // Dispara imediatamente a próxima conversão em segundo plano no DS18B20
   sensorDS18B20.requestTemperatures();
 
-  // Verifica se o sensor respondeu corretamente (DEVICE_DISCONNECTED_C = -127.0)
+  // 1. Verifica se houve falha de comunicação (-127°C ou fora da faixa física)
   if (leituraC == DEVICE_DISCONNECTED_C || leituraC < -55.0f || leituraC > 125.0f) {
-    sensorConectado = false;
-  } else {
-    sensorConectado = true;
-    temperaturaAtual = (int)round(leituraC);
+    falhasConsecutivas++;
+    if (falhasConsecutivas >= MAX_FALHAS_CONSECUTIVAS) {
+      sensorConectado = false;
+    }
+    return;
   }
+
+  // 2. Filtra o valor de Power-On Reset do DS18B20 (+85.0°C):
+  // Quando o relé liga uma carga forte (como a Peltier 12V), uma oscilação rápida na fonte
+  // pode fazer o DS18B20 retornar 85.0°C por 1 ciclo, o que desligaria o aquecedor por engano!
+  if (primeiraLeituraFeita && (fabs(leituraC - 85.0f) < 0.01f) && (fabs(temperaturaRealC - 85.0f) > 5.0f)) {
+    Serial.println("[AVISO] Leitura espuria de 85.0C do DS18B20 ignorada.");
+    return;
+  }
+
+  // Leitura válida!
+  falhasConsecutivas   = 0;
+  sensorConectado      = true;
+  primeiraLeituraFeita = true;
+  temperaturaRealC     = leituraC;
+  temperaturaAtual     = (int)round(leituraC);
 }
 
-void atualizarControleRele() {
-  // Segurança: se o sensor desconectar ou falhar, desliga o aquecedor imediatamente
+/**
+ * Controla o relé do aquecedor (Pastilha Peltier):
+ * - Quando o usuário acaba de confirmar um alvo maior que a temperatura atual, liga na hora.
+ * - Em operação contínua, mantém ligado enquanto temperaturaRealC < temperaturaConfirmada,
+ *   e só desliga quando atingir ou passar de temperaturaConfirmada.
+ */
+void atualizarControleRele(bool acabouDeConfirmar) {
+  // Segurança: se o sensor desconectar de vez (5 falhas seguidas), desliga o aquecedor
   if (!sensorConectado) {
     aquecedorLigado = false;
     digitalWrite(PINO_RELE, RELE_DESLIGADO);
     return;
   }
 
-  // Lógica de Aquecimento (Chaleira) com Histerese:
-  if (!aquecedorLigado && (temperaturaAtual <= (temperaturaConfirmada - HISTERESE))) {
-    aquecedorLigado = true;
-    digitalWrite(PINO_RELE, RELE_LIGADO);
-  } else if (aquecedorLigado && (temperaturaAtual >= temperaturaConfirmada)) {
+  float alvoFloat = (float)temperaturaConfirmada;
+
+  if (temperaturaRealC >= alvoFloat) {
+    // Atingiu ou ultrapassou a temperatura desejada -> DESLIGA o aquecedor
     aquecedorLigado = false;
     digitalWrite(PINO_RELE, RELE_DESLIGADO);
+  } else if (acabouDeConfirmar && (temperaturaRealC < alvoFloat)) {
+    // Usuário acabou de confirmar uma temperatura maior que a atual -> LIGA imediatamente
+    aquecedorLigado = true;
+    digitalWrite(PINO_RELE, RELE_LIGADO);
+  } else if (!aquecedorLigado && (temperaturaRealC <= (alvoFloat - HISTERESE_C))) {
+    // Temperatura caiu 0.5°C abaixo do alvo -> LIGA o aquecedor para manter a temperatura
+    aquecedorLigado = true;
+    digitalWrite(PINO_RELE, RELE_LIGADO);
   }
 }
 
@@ -313,7 +353,7 @@ void imprimirStatusSerial() {
   }
 
   Serial.print("Temperatura no Sensor eh: ");
-  Serial.print(temperaturaAtual);
+  Serial.print(temperaturaRealC);
   Serial.print("*C | Alvo Confirmado: ");
   Serial.print(temperaturaConfirmada);
   Serial.print("*C");
