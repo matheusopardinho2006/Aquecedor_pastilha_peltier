@@ -110,3 +110,11 @@ Dependências configuradas no `platformio.ini`:
   Matheus Oliveira Pardinho
 - LinkedIn: https://www.linkedin.com/in/matheus-oliveira-pardinho-10bb81226/
 - GitHub: https://github.com/matheusopardinho2006
+
+  Vitor Bueno
+
+
+  Felipe Maciel
+
+
+  Eduardo Elias
